@@ -1,0 +1,248 @@
+# Deflicker Presets — All approaches for removing LED PWM flicker from video
+#
+# Each approach shares the same pipeline:
+#   1. Measure per-row brightness at 540p (or full-res for spot-replace)
+#   2. Compute correction factors using the chosen method
+#   3. Apply corrections with CUDA-accelerated decode/NVENC encode
+#   4. Verify results on ceiling and wall regions
+
+# ─── Global defaults ───
+defaults:
+  qp: 10
+  dark_floor: 25
+  spatial_sigma: 6
+
+# ─── Video flicker types ───
+video_types:
+  whole-frame:
+    description: >
+      LED panels reflecting off walls, ceiling, floors. The entire frame
+      pulses because the reflected light covers large surfaces. Appears as
+      a slow ~20Hz brightness oscillation (100Hz LED at 59.94fps = 3-frame
+      beat cycle). Dark surfaces show it most — bright LED panels are
+      saturated and don't visibly flicker.
+    detection: >
+      Row brightness at 540p varies by 1-3% frame-to-frame with a clear
+      3-frame repeating pattern. FFT shows a peak at ~19.88Hz.
+    recommended: temporal-median
+
+  spot:
+    description: >
+      Small flickering light sources — exposed filament bulbs, fairy lights,
+      candles, point LEDs. Only a few pixels flicker while the rest of the
+      frame is stable. Standard 540p approaches miss these because the
+      features are 2-5 pixels at 4K (sub-pixel at 540p).
+    detection: >
+      Bright pixels (>150) with high temporal std (>40) concentrated in
+      small clusters in the top portion of frame.
+    recommended: spot-replace
+
+# ─── Approaches ───
+approaches:
+  auto:
+    title: "Auto Detect"
+    description: >
+      Automatically selects the best approach based on the video content.
+      Quick-scans for bright flickering spots (filament bulbs) — if found,
+      uses spot-replace. Otherwise uses temporal-median for whole-frame flicker.
+    use_case: "Default — let the tool choose the right approach"
+    type: auto
+
+  temporal-median:
+    title: "Temporal Median Filter"
+    description: >
+      Replaces each pixel's brightness with the temporal median over a small
+      window. Completely eliminates oscillations shorter than the window.
+      Most aggressive approach — doesn't try to preserve the flicker signal,
+      just removes it entirely.
+    use_case: "Best for whole-frame LED flicker (reflected light on walls/ceiling)"
+    type: 2d
+    params:
+      radius:
+        default: 2
+        help: "Temporal radius in frames (5-frame window for 3-frame LED cycle)"
+      dark_floor:
+        default: 25
+        help: "Suppress corrections below this brightness level"
+      spatial_sigma:
+        default: 6
+        help: "Row smoothing sigma at 540p"
+
+  running-mean:
+    title: "Running Temporal Baseline"
+    description: >
+      Computes a running mean over a large temporal window for each row.
+      Correction = baseline / actual. Large windows average out the LED
+      cycle while tracking slower camera movement changes.
+    use_case: "Good general-purpose deflicker for whole-frame flicker"
+    type: 1d
+    params:
+      window:
+        default: 300
+        help: "Temporal window in frames (~5s at 60fps)"
+      clamp:
+        default: 1.30
+        help: "Maximum correction factor (e.g. 1.30 = ±30%)"
+      dark_floor:
+        default: 25
+        help: "Suppress corrections below this brightness level"
+      spatial_sigma:
+        default: 6
+        help: "Row smoothing sigma at 540p"
+
+  fft-notch:
+    title: "FFT Notch Filter"
+    description: >
+      FFT of each row's temporal signal, zeros out the bin(s) at the
+      aliased beat frequency (100Hz LED at 59.94fps → 19.88Hz), then IFFT.
+      Only removes the exact LED oscillation; preserves everything else.
+    use_case: "Precise removal of LED beat frequency only (subtle, ~2% correction)"
+    type: 1d
+    params:
+      led_freq:
+        default: 100
+        help: "LED PWM frequency in Hz"
+      notch_width:
+        default: 1.0
+        help: "Notch half-width in Hz"
+      dark_floor:
+        default: 25
+        help: "Suppress corrections below this brightness level"
+      spatial_sigma:
+        default: 6
+        help: "Row smoothing sigma at 540p"
+
+  bcc:
+    title: "Color-Distance Weighted Average"
+    description: >
+      Boris FX style per-row temporal averaging, weighted by brightness
+      similarity. Small changes (flicker) get high weight and are smoothed;
+      large changes (motion/scene) get low weight and are preserved.
+    use_case: "Good when scene changes or cuts are present in the clip"
+    type: 1d
+    params:
+      radius:
+        default: 15
+        help: "Temporal radius in frames"
+      sigma:
+        default: 3.0
+        help: "Color-distance sigma (lower = more selective)"
+      spatial_sigma:
+        default: 6
+        help: "Row smoothing sigma at 540p"
+
+  physical-model:
+    title: "Physical LED + Rolling Shutter Model"
+    description: >
+      Fits LED waveform parameters (amplitude, exponent, phase) from the
+      bright ceiling rows, then computes exact corrections using the
+      rolling shutter timing model. Most theoretically precise but fragile
+      — requires good initial data and can overfit.
+    use_case: "When you know the exact LED frequency and want physics-based correction"
+    type: 1d
+    params:
+      led_freq:
+        default: 100
+        help: "LED PWM frequency in Hz"
+      readout_ms:
+        default: 15.0
+        help: "Sensor readout time in milliseconds"
+      dark_floor:
+        default: 25
+        help: "Suppress corrections below this brightness level"
+      spatial_sigma:
+        default: 4
+        help: "Row smoothing sigma at 540p"
+
+  hybrid:
+    title: "FFT Notch + Running Mean"
+    description: >
+      Two-stage: FFT notch removes the exact LED oscillation, then running
+      mean smooths remaining drift. In practice, worse than either alone
+      because the FFT stage can introduce artifacts.
+    use_case: "Experimental — not recommended for production use"
+    type: 1d
+    params:
+      window:
+        default: 300
+        help: "Running mean temporal window"
+      clamp:
+        default: 1.30
+        help: "Maximum correction factor"
+      led_freq:
+        default: 100
+        help: "LED PWM frequency in Hz"
+      notch_width:
+        default: 1.0
+        help: "Notch half-width in Hz"
+      dark_floor:
+        default: 25
+        help: "Suppress corrections below this brightness level"
+      spatial_sigma:
+        default: 6
+        help: "Row smoothing sigma at 540p"
+
+  global-row:
+    title: "Global + Per-Row Residual"
+    description: >
+      Stage 1: normalizes each frame to the running mean brightness (global
+      correction). Stage 2: per-row residual corrections with a short window
+      to remove remaining rolling shutter banding.
+    use_case: "When global frame brightness varies more than per-row banding"
+    type: 1d
+    params:
+      window:
+        default: 300
+        help: "Running mean temporal window"
+      clamp:
+        default: 1.30
+        help: "Maximum correction factor"
+      dark_floor:
+        default: 25
+        help: "Suppress corrections below this brightness level"
+      spatial_sigma:
+        default: 6
+        help: "Row smoothing sigma at 540p"
+
+  pixel-smooth:
+    title: "Per-Pixel Color-Distance Weighted Smooth"
+    description: >
+      Full 2D per-pixel BCC-style correction. For each pixel, averages
+      across frames weighted by brightness similarity of THAT SAME PIXEL.
+      Dark pixels naturally get small corrections (noisy → dissimilar →
+      low weight). Motion is preserved (moved pixels → dissimilar).
+    use_case: "High quality whole-frame deflicker preserving motion and scene changes"
+    type: 2d
+    params:
+      radius:
+        default: 15
+        help: "Temporal radius in frames"
+      pixel_sigma:
+        default: 5.0
+        help: "Per-pixel color distance sigma"
+      dark_floor:
+        default: 25
+        help: "Suppress corrections below this brightness level"
+
+  spot-replace:
+    title: "Targeted Spot Deflicker"
+    description: >
+      Works at NATIVE VIDEO RESOLUTION (not 540p) on detected flickering
+      bright spots. Detects bright pixels with high temporal variance,
+      builds bounding boxes around clusters, applies temporal median
+      replacement within each box with per-frame tracking masks.
+    use_case: "Small LED filament bulbs, fairy lights, point sources"
+    type: spot
+    params:
+      radius:
+        default: 2
+        help: "Temporal radius in frames"
+      bright_threshold:
+        default: 150
+        help: "Minimum pixel brightness to consider as a spot"
+      std_threshold:
+        default: 40
+        help: "Minimum temporal std to consider as flickering"
+      pad:
+        default: 30
+        help: "Pixels of padding around each detected spot"
